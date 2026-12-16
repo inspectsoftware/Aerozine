@@ -65,7 +65,7 @@ const DISCONNECTS: [&str; 7] = [
 ];
 
 // Roblox's error 403 dialog as players report it; not seen in a log yet.
-const AUTH_FAILED: [&str; 2] = ["encountered during authentication", "Error Code: 403"];
+const AUTH_FAILED: [&str; 3] = ["encountered during authentication", "Error Code: 403", "WebLogin authentication failure"];
 
 // Reasons 285 (DisconnectClientInitiated: Leave) and 273 (the same account launched elsewhere).
 fn client_initiated(line: &str) -> bool {
@@ -260,6 +260,10 @@ pub fn parse_line(line: &str, facts: &mut LogFacts) {
         facts.auth_failed = true;
         return;
     }
+    if !facts.in_game && let Some(id) = tracker_id(line) {
+        facts.browser_tracker_id = Some(id);
+        return;
+    }
     if matches!(tag, Some("FLog::Output" | "FLog::Warning" | "FLog::Error")) && joining.is_none() {
         return;
     }
@@ -384,7 +388,8 @@ fn names_reason(text: &str) -> bool {
 }
 
 fn tracker_id(line: &str) -> Option<i64> {
-    number_after(line, "websiteBTId is ").or_else(|| number_after(line, "BTID is overriden to "))
+    const MARKERS: [&str; 3] = ["websiteBTId is ", "BTID is overriden to ", "web browserTrackerId = ["];
+    MARKERS.iter().find_map(|m| number_after(line, m))
 }
 
 fn number_after(line: &str, marker: &str) -> Option<i64> {
@@ -639,6 +644,8 @@ mod tests {
     fn other_documented_lines() {
         let f = parsed(&[&line(&format!("[FLog::AppRemoteCheckStarterModule] BTID is overriden to {BTID}."))]);
         assert_eq!(f.browser_tracker_id, Some(BTID));
+        let mac = parsed(&[&line(&format!("[FLog::Output] (AppDelegate) web browserTrackerId = [{BTID}]."))]);
+        assert_eq!(mac.browser_tracker_id, Some(BTID));
         assert!(parsed(&[&line("[FLog::Network] Sending disconnect with reason: 267")]).disconnected);
         assert!(parsed(&[&line("[FLog::Network] serverId: 10.9.2.90|51492")]).in_game);
         assert!(parsed(&[&line("[FLog::Something] reason: challengedByGcs")]).challenged);
@@ -647,7 +654,7 @@ mod tests {
 
     #[test]
     fn a_refused_sign_in_counts_only_before_the_game() {
-        for l in ["[FLog::Error] An error was encountered during authentication", "[FLog::Output] Error Code: 403"] {
+        for l in ["[FLog::Error] An error was encountered during authentication", "[FLog::Output] Error Code: 403", "[FLog::Warning] (RobloxPlayerAppDelegate) WebLogin authentication failure error message: HttpStatusError"] {
             assert!(parsed(&[&line(l)]).auth_failed, "{l}");
         }
         let mut f = LogFacts { in_game: true, ..LogFacts::default() };
