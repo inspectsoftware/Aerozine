@@ -1,0 +1,9 @@
+{
+  "version": "2026-12-16.1",
+  "entries": [
+    { "ids": [25960], "city": "London", "region": "Europe", "country": "GB" },
+    { "ids": [512, 25502, 25853], "city": "Frankfurt", "region": "Europe", "country": "DE" },
+    { "ids": [388], "city": "Amsterdam", "region": "Europe", "country": "NL" },
+    { "ids": [437], "city": "Paris", "region": "Europe", "country": "FR" }
+  ]
+}

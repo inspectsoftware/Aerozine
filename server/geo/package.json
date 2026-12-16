@@ -1,0 +1,9 @@
+{
+  "name": "aerozine-geo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "label": "node scripts/label.mjs"
+  }
+}

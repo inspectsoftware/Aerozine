@@ -1,0 +1,7 @@
+target/
+*.log
+.claude/
+.impeccable/
+CLAUDE.md
+AGENTS.md
+/prototypes/

@@ -1,0 +1,7 @@
+CREATE TABLE IF NOT EXISTS seen (
+  id INTEGER PRIMARY KEY,
+  prefix TEXT,
+  count INTEGER NOT NULL,
+  first_at INTEGER NOT NULL,
+  last_at INTEGER NOT NULL
+);
