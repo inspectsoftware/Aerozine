@@ -169,6 +169,7 @@ fn shots(place: i64, asked: Variant, data_dir: &Path, out: &Path, brand: &Brand)
             let (w, h) = draw::window_size();
             let scale = 2.0;
             painter.gfx.set_dpi(96.0 * scale);
+            painter.prepare(&card);
             let target = painter.gfx.offscreen((w * scale) as u32, (h * scale) as u32)?;
             painter.paint(&Frame { card: &card, now: base + at, hover: None }, &mut motion)?;
             let img = painter.gfx.read(&target)?;

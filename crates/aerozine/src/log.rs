@@ -78,6 +78,26 @@ pub fn find_log(dir: &Path, browser_tracker_id: i64, since: SystemTime) -> Optio
     find_log_in(&player_logs(dir), browser_tracker_id, since)
 }
 
+pub fn find_log_cached(
+    dir: &Path,
+    browser_tracker_id: i64,
+    since: SystemTime,
+    checked: &mut std::collections::HashMap<PathBuf, u64>,
+) -> Option<PathBuf> {
+    let logs = player_logs(dir);
+    for path in newest_since(&logs, since, &[]) {
+        let len = std::fs::metadata(path).map_or(0, |m| m.len());
+        if checked.get(path).copied() == Some(len) && len >= 64 * 1024 {
+            continue;
+        }
+        if names_tracker(path, browser_tracker_id) {
+            return Some(path.clone());
+        }
+        checked.insert(path.clone(), len);
+    }
+    None
+}
+
 pub struct PlayerLog {
     path: PathBuf,
     modified: SystemTime,
@@ -179,23 +199,48 @@ pub fn read_new(path: &Path, offset: u64, facts: &mut LogFacts, on_problem: impl
     read_new_capped(path, offset, MAX_READ_BYTES, facts, on_problem)
 }
 
+pub fn read_new_file(
+    f: &mut File,
+    offset: u64,
+    buf: &mut Vec<u8>,
+    facts: &mut LogFacts,
+    on_problem: impl FnMut(&str, usize),
+) -> std::io::Result<u64> {
+    read_new_from_handle(f, offset, MAX_READ_BYTES, buf, facts, on_problem)
+}
+
 fn read_new_capped(
     path: &Path,
     offset: u64,
     max_bytes: u64,
     facts: &mut LogFacts,
-    mut on_problem: impl FnMut(&str, usize),
+    on_problem: impl FnMut(&str, usize),
 ) -> std::io::Result<u64> {
     let mut f = open_shared(path)?;
+    let mut buf = Vec::new();
+    read_new_from_handle(&mut f, offset, max_bytes, &mut buf, facts, on_problem)
+}
+
+fn read_new_from_handle(
+    f: &mut File,
+    offset: u64,
+    max_bytes: u64,
+    buf: &mut Vec<u8>,
+    facts: &mut LogFacts,
+    mut on_problem: impl FnMut(&str, usize),
+) -> std::io::Result<u64> {
     let len = f.metadata()?.len();
     let mut offset = if len < offset { 0 } else { offset };
+    if len == offset {
+        return Ok(offset);
+    }
     let skipped = len.saturating_sub(offset) > max_bytes;
     if skipped {
         offset = len.saturating_sub(max_bytes);
     }
     f.seek(SeekFrom::Start(offset))?;
-    let mut buf = Vec::new();
-    (&f).take(max_bytes).read_to_end(&mut buf)?;
+    buf.clear();
+    (&*f).take(max_bytes).read_to_end(buf)?;
     let Some(end) = buf.iter().rposition(|&b| b == b'\n') else { return Ok(offset) };
     let start = if skipped {
         match buf[..end].iter().position(|&b| b == b'\n') {
@@ -402,7 +447,7 @@ fn is_guid(s: &str) -> bool {
     s.len() == 36 && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
-fn open_shared(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_shared(path: &Path) -> std::io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]

@@ -1,4 +1,3 @@
-use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D::*;
@@ -8,12 +7,36 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{Interface, Result};
 use windows_numerics::{Matrix3x2, Vector2};
 
+use super::loader;
 use super::look::Rgba;
 use super::path::{self, Pt, Seg, Shape};
 use super::text::{Fonts, Text};
 
 pub const fn v(x: f32, y: f32) -> Vector2 {
     Vector2 { X: x, Y: y }
+}
+
+pub fn rotation_around(deg: f32, c: Vector2) -> Matrix3x2 {
+    let (s, k) = deg.to_radians().sin_cos();
+    Matrix3x2 {
+        M11: k,
+        M12: s,
+        M21: -s,
+        M22: k,
+        M31: c.X - c.X * k + c.Y * s,
+        M32: c.Y - c.X * s - c.Y * k,
+    }
+}
+
+pub fn scale_around(sx: f32, sy: f32, c: Vector2) -> Matrix3x2 {
+    Matrix3x2 {
+        M11: sx,
+        M12: 0.0,
+        M21: 0.0,
+        M22: sy,
+        M31: c.X - sx * c.X,
+        M32: c.Y - sy * c.Y,
+    }
 }
 
 pub const fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
@@ -29,20 +52,50 @@ pub fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> D2D1_ROUNDED_RECT {
     D2D1_ROUNDED_RECT { rect: rect(x, y, w, h), radiusX: r, radiusY: r }
 }
 
-const EVERYWHERE: D2D_RECT_F = D2D_RECT_F { left: -1e7, top: -1e7, right: 1e7, bottom: 1e7 };
-
 #[derive(Clone)]
 pub struct Image {
     pub bitmap: ID2D1Bitmap1,
+    pub brush: ID2D1BitmapBrush1,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Clone)]
+pub struct BakedShadow {
+    pub bitmap: ID2D1Bitmap1,
+    pub pad: f32,
     pub w: f32,
     pub h: f32,
 }
 
 pub fn device(kind: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
-    let mut device = None;
-    // SAFETY: device creation with an out-pointer that lives for the call.
-    unsafe { D3D11CreateDevice(None, kind, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, None)? };
-    device.ok_or_else(windows::core::Error::empty)
+    loader::d3d11_create_device(None, kind, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION)
+}
+
+pub fn device_low_power() -> Result<ID3D11Device> {
+    if let Ok(factory) = loader::create_dxgi_factory1()
+        && let Ok(f6) = factory.cast::<IDXGIFactory6>()
+    {
+        for i in 0..8 {
+            // SAFETY: enumerating DXGI adapters by minimum-power GPU preference.
+            let Ok(adapter): Result<IDXGIAdapter1> = (unsafe { f6.EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_MINIMUM_POWER) }) else {
+                break;
+            };
+            // SAFETY: querying adapter description.
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            if let Ok(base) = adapter.cast::<IDXGIAdapter>()
+                && let Ok(dev) = loader::d3d11_create_device(Some(&base), D3D_DRIVER_TYPE_UNKNOWN, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION)
+            {
+                return Ok(dev);
+            }
+        }
+    }
+    device(D3D_DRIVER_TYPE_HARDWARE)
 }
 
 pub struct Gfx {
@@ -68,11 +121,11 @@ fn bind(factory: &ID2D1Factory1, d3d: &ID3D11Device) -> Result<(ID2D1DeviceConte
 
 impl Gfx {
     pub fn new(fonts: Fonts, d3d: &ID3D11Device, warp: bool) -> Result<Self> {
-        // SAFETY: factory calls; every object is owned by the returned struct.
-        unsafe {
-            let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let (dc, dxgi, brush) = bind(&factory, d3d)?;
-            let round = factory.CreateStrokeStyle(
+        let factory = loader::d2d1_create_factory(D2D1_FACTORY_TYPE_SINGLE_THREADED)?;
+        let (dc, dxgi, brush) = bind(&factory, d3d)?;
+        // SAFETY: factory call on owned factory.
+        let round = unsafe {
+            factory.CreateStrokeStyle(
                 &D2D1_STROKE_STYLE_PROPERTIES1 {
                     startCap: D2D1_CAP_STYLE_ROUND,
                     endCap: D2D1_CAP_STYLE_ROUND,
@@ -84,14 +137,14 @@ impl Gfx {
                     transformType: D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
                 },
                 None,
-            )?;
-            Ok(Self { factory, dc, dxgi, fonts, warp, brush, round })
-        }
+            )?
+        };
+        Ok(Self { factory, dc, dxgi, fonts, warp, brush, round })
     }
 
-    pub fn adopt(&mut self, d3d: &ID3D11Device) -> Result<()> {
+    pub fn adopt(&mut self, d3d: &ID3D11Device, warp: bool) -> Result<()> {
         let (dc, dxgi, brush) = bind(&self.factory, d3d)?;
-        (self.dc, self.dxgi, self.brush, self.warp) = (dc, dxgi, brush, false);
+        (self.dc, self.dxgi, self.brush, self.warp) = (dc, dxgi, brush, warp);
         Ok(())
     }
 
@@ -192,15 +245,19 @@ impl Gfx {
         self.with(Matrix3x2::scale(size / 16.0, size / 16.0) * Matrix3x2::translation(x, y), || self.stroke(g, c, 1.5));
     }
 
-    pub fn layer(&self, mask: Option<&ID2D1Geometry>, opacity: f32, draw: impl FnOnce()) {
-        self.push_layer(mask, opacity);
+    pub fn layer(&self, bounds: D2D_RECT_F, mask: Option<&ID2D1Geometry>, opacity: f32, draw: impl FnOnce()) {
+        if mask.is_none() && opacity >= 0.999 {
+            draw();
+            return;
+        }
+        self.push_layer(bounds, mask, opacity);
         draw();
         self.pop_layer();
     }
 
-    pub fn push_layer(&self, mask: Option<&ID2D1Geometry>, opacity: f32) {
+    pub fn push_layer(&self, bounds: D2D_RECT_F, mask: Option<&ID2D1Geometry>, opacity: f32) {
         let params = D2D1_LAYER_PARAMETERS1 {
-            contentBounds: EVERYWHERE,
+            contentBounds: bounds,
             geometricMask: std::mem::ManuallyDrop::new(mask.cloned()),
             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             maskTransform: Matrix3x2::identity(),
@@ -223,32 +280,31 @@ impl Gfx {
         unsafe { self.factory.CreateRoundedRectangleGeometry(r)?.cast() }
     }
 
-    pub fn image(&self, rgba: &image::RgbaImage) -> Result<Image> {
-        let (w, h) = rgba.dimensions();
-        let mut bgra = Vec::with_capacity(rgba.len());
-        for p in rgba.pixels() {
-            let [r, g, b, a] = p.0;
-            let pre = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
-            bgra.extend_from_slice(&[pre(b), pre(g), pre(r), a]);
-        }
+    pub fn image_pbgra(&self, w: u32, h: u32, pbgra: &[u8]) -> Result<Image> {
         let props = bitmap_props(96.0, D2D1_BITMAP_OPTIONS_NONE);
-        // SAFETY: `bgra` holds w*h*4 bytes with the pitch given.
-        let bitmap = unsafe { self.dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(bgra.as_ptr().cast()), w * 4, &props)? };
-        Ok(Image { bitmap, w: w as f32, h: h as f32 })
+        let brush_props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+        };
+        // SAFETY: `pbgra` holds at least w*h*4 bytes with pitch w*4.
+        unsafe {
+            let bitmap = self.dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(pbgra.as_ptr().cast()), w * 4, &props)?;
+            let brush = self.dc.CreateBitmapBrush(&bitmap, Some(&brush_props), None)?;
+            Ok(Image { bitmap, brush, w: w as f32, h: h as f32 })
+        }
     }
 
-    pub fn image_round(&self, img: &Image, shape: &D2D1_ROUNDED_RECT, opacity: f32) -> Result<()> {
-        let brush = self.image_brush(img, shape.rect, opacity)?;
+    pub fn image_round(&self, img: &Image, shape: &D2D1_ROUNDED_RECT, opacity: f32) {
+        self.bind_image_brush(img, shape.rect, opacity);
         // SAFETY: drawing between BeginDraw and EndDraw.
-        unsafe { self.dc.FillRoundedRectangle(shape, &brush) };
-        Ok(())
+        unsafe { self.dc.FillRoundedRectangle(shape, &img.brush) };
     }
 
-    pub fn image_circle(&self, img: &Image, cx: f32, cy: f32, r: f32, opacity: f32) -> Result<()> {
-        let brush = self.image_brush(img, rect(cx - r, cy - r, 2.0 * r, 2.0 * r), opacity)?;
+    pub fn image_circle(&self, img: &Image, cx: f32, cy: f32, r: f32, opacity: f32) {
+        self.bind_image_brush(img, rect(cx - r, cy - r, 2.0 * r, 2.0 * r), opacity);
         // SAFETY: as above.
-        unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: v(cx, cy), radiusX: r, radiusY: r }, &brush) };
-        Ok(())
+        unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: v(cx, cy), radiusX: r, radiusY: r }, &img.brush) };
     }
 
     pub fn ring(&self, cx: f32, cy: f32, r: f32, c: Rgba, width: f32) {
@@ -261,17 +317,14 @@ impl Gfx {
         unsafe { self.dc.FillRectangle(&r, brush) }
     }
 
-    fn image_brush(&self, img: &Image, dest: D2D_RECT_F, opacity: f32) -> Result<ID2D1BitmapBrush1> {
+    fn bind_image_brush(&self, img: &Image, dest: D2D_RECT_F, opacity: f32) {
         let (dw, dh) = (dest.right - dest.left, dest.bottom - dest.top);
         let scale = (dw / img.w).max(dh / img.h);
         let (ox, oy) = (dest.left + (dw - img.w * scale) / 2.0, dest.top + (dh - img.h * scale) / 2.0);
-        let props = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
-        // SAFETY: a brush that lives for the caller's draw call only.
+        // SAFETY: updates transform and opacity on the cached brush owned by `img`.
         unsafe {
-            let brush = self.dc.CreateBitmapBrush(&img.bitmap, Some(&props), None)?;
-            brush.SetTransform(&(Matrix3x2::scale(scale, scale) * Matrix3x2::translation(ox, oy)));
-            brush.SetOpacity(opacity);
-            Ok(brush)
+            img.brush.SetTransform(&(Matrix3x2::scale(scale, scale) * Matrix3x2::translation(ox, oy)));
+            img.brush.SetOpacity(opacity);
         }
     }
 
@@ -300,33 +353,54 @@ impl Gfx {
         }
     }
 
-    pub fn shadow(&self, w: f32, h: f32, radius: f32, blur: f32, c: Rgba) -> Result<ID2D1Effect> {
+    pub fn bake_shadow(&self, w: f32, h: f32, radius: f32, blur: f32, c: Rgba) -> Result<BakedShadow> {
         let dpi = self.dpi();
-        let px = |d: f32| (d * dpi / 96.0).ceil().max(1.0) as u32;
-        // SAFETY: called inside a draw with an identity transform and no layer pushed; the target is swapped to an offscreen bitmap and back.
+        let scale = dpi / 96.0;
+        let pad = (blur * 1.5).ceil() + 4.0;
+        let px = |d: f32| (d * scale).ceil().max(1.0) as u32;
+        let (sw, sh) = (px(w), px(h));
+        let (bw, bh) = (px(w + 2.0 * pad), px(h + 2.0 * pad));
+        // SAFETY: called outside BeginDraw/EndDraw; restores target and transform before return.
         unsafe {
-            let shape = self.dc.CreateBitmap(D2D_SIZE_U { width: px(w), height: px(h) }, None, 0, &bitmap_props(dpi, D2D1_BITMAP_OPTIONS_TARGET))?;
-            let before = self.dc.GetTarget()?;
+            let mut before_tx = Matrix3x2::default();
+            self.dc.GetTransform(&mut before_tx);
+            self.dc.SetTransform(&Matrix3x2::identity());
+            self.dc.SetDpi(dpi, dpi);
+
+            let shape = self.dc.CreateBitmap(D2D_SIZE_U { width: sw, height: sh }, None, 0, &bitmap_props(dpi, D2D1_BITMAP_OPTIONS_TARGET))?;
             self.dc.SetTarget(&shape);
+            self.dc.BeginDraw();
             self.dc.Clear(Some(&color(Rgba(0.0, 0.0, 0.0, 0.0))));
             self.dc.FillRoundedRectangle(&rounded(0.0, 0.0, w, h, radius), self.paint(Rgba(0.0, 0.0, 0.0, 1.0)));
-            self.dc.SetTarget(&before);
+            self.dc.EndDraw(None, None)?;
+
             let fx = self.dc.CreateEffect(&CLSID_D2D1Shadow)?;
             fx.SetInput(0, &shape, true);
             fx.SetValue(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &(blur / 2.0).to_le_bytes())?;
             let rgba: Vec<u8> = [c.0, c.1, c.2, c.3].iter().flat_map(|v| v.to_le_bytes()).collect();
             fx.SetValue(D2D1_SHADOW_PROP_COLOR.0 as u32, D2D1_PROPERTY_TYPE_VECTOR4, &rgba)?;
-            fx.SetValue(D2D1_PROPERTY_CACHED.0 as u32, D2D1_PROPERTY_TYPE_BOOL, &1u32.to_le_bytes())?;
-            Ok(fx)
+            fx.SetValue(D2D1_SHADOW_PROP_OPTIMIZATION.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &(D2D1_SHADOW_OPTIMIZATION_BALANCED.0 as u32).to_le_bytes())?;
+
+            let baked = self.dc.CreateBitmap(D2D_SIZE_U { width: bw, height: bh }, None, 0, &bitmap_props(dpi, D2D1_BITMAP_OPTIONS_TARGET))?;
+            self.dc.SetTarget(&baked);
+            self.dc.BeginDraw();
+            self.dc.Clear(Some(&color(Rgba(0.0, 0.0, 0.0, 0.0))));
+            if let Ok(out) = fx.GetOutput() {
+                self.dc.DrawImage(&out, Some(&v(pad, pad)), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            }
+            self.dc.EndDraw(None, None)?;
+
+            self.dc.SetTarget(None);
+            self.dc.SetTransform(&before_tx);
+            Ok(BakedShadow { bitmap: baked, pad, w, h })
         }
     }
 
-    pub fn draw_effect(&self, fx: &ID2D1Effect, x: f32, y: f32) {
+    pub fn draw_shadow(&self, s: &BakedShadow, x: f32, y: f32) {
+        let dest = rect(x - s.pad, y - s.pad, s.w + 2.0 * s.pad, s.h + 2.0 * s.pad);
         // SAFETY: drawing between BeginDraw and EndDraw.
         unsafe {
-            if let Ok(out) = fx.GetOutput() {
-                self.dc.DrawImage(&out, Some(&v(x, y)), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-            }
+            self.dc.DrawBitmap(&s.bitmap, Some(&dest), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
         }
     }
 

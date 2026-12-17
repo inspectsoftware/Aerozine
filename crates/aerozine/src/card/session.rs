@@ -1,6 +1,10 @@
-use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::Mutex;
+#[cfg(windows)]
+use std::sync::OnceLock;
 use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
 use super::Look;
 use crate::brand::Brand;
@@ -9,27 +13,108 @@ use crate::now_ms;
 
 const TICK: Duration = Duration::from_millis(500);
 
-pub type Events = Sender<LaunchEvent>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Closed;
+
+#[derive(Clone)]
+pub struct Events {
+    tx: Sender<LaunchEvent>,
+    #[cfg(windows)]
+    wake: Option<super::window::WakeHandle>,
+}
+
+impl Events {
+    pub fn send(&self, event: LaunchEvent) -> Result<(), Closed> {
+        let res = self.tx.send(event).map_err(|_| Closed);
+        #[cfg(windows)]
+        if res.is_ok()
+            && let Some(w) = &self.wake
+        {
+            w.wake();
+        }
+        res
+    }
+}
+
+impl From<Sender<LaunchEvent>> for Events {
+    fn from(tx: Sender<LaunchEvent>) -> Self {
+        Self {
+            tx,
+            #[cfg(windows)]
+            wake: None,
+        }
+    }
+}
 
 static CURRENT: Mutex<Option<Events>> = Mutex::new(None);
 
+#[cfg(windows)]
+struct Resident {
+    jobs: Mutex<Sender<super::window::LaunchJob>>,
+    wake: super::window::WakeHandle,
+}
+
+#[cfg(windows)]
+static RESIDENT: OnceLock<Resident> = OnceLock::new();
+
+#[cfg(windows)]
+fn resident() -> &'static Resident {
+    RESIDENT.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = super::window::WakeHandle::new();
+        let worker_wake = wake.clone();
+        if let Err(e) = std::thread::Builder::new().name("aerozine-card".into()).spawn(move || {
+            super::window::serve(rx, worker_wake);
+        }) {
+            log::warn!("launch card: resident thread not started: {e}");
+        }
+        Resident { jobs: Mutex::new(tx), wake }
+    })
+}
+
+pub fn warm() {
+    #[cfg(windows)]
+    {
+        let _ = resident();
+    }
+}
+
 pub fn show(look: Look, brand: Brand) -> Events {
+    show_timed(look, brand, None)
+}
+
+#[cfg(windows)]
+pub fn show_timed(look: Look, brand: Brand, first_frame: Option<Sender<Duration>>) -> Events {
+    let began = Instant::now();
+    let res = resident();
     let (tx, rx) = std::sync::mpsc::channel();
-    if let Some(old) = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).replace(tx.clone()) {
+    let events = Events { tx, wake: Some(res.wake.clone()) };
+    if let Some(old) = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).replace(events.clone()) {
         let _ = old.send(LaunchEvent::Dismiss);
     }
-    let started = std::thread::Builder::new().name("launch-card".into()).spawn(move || {
-        #[cfg(windows)]
-        if super::window::run(&rx, &look, &brand).is_ok() {
-            return;
-        }
-        let _ = (&look, &brand);
-        log_only(&rx);
-    });
+    let job = super::window::LaunchJob { look, brand, rx, began, first_frame };
+    let sent = res.jobs.lock().unwrap_or_else(|e| e.into_inner()).send(job);
+    if sent.is_ok() {
+        res.wake.wake();
+    } else {
+        log::warn!("launch card: resident worker unavailable");
+    }
+    events
+}
+
+#[cfg(not(windows))]
+pub fn show_timed(look: Look, brand: Brand, _first_frame: Option<Sender<Duration>>) -> Events {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let events = Events { tx };
+    if let Some(old) = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).replace(events.clone()) {
+        let _ = old.send(LaunchEvent::Dismiss);
+    }
+    let _ = (&look, &brand);
+    let started = std::thread::Builder::new().name("launch-card".into()).spawn(move || log_only(&rx));
     if let Err(e) = started {
         log::warn!("launch card: not started: {e}");
     }
-    tx
+    events
 }
 
 pub fn dismiss() {
@@ -57,7 +142,7 @@ impl Journal {
     }
 }
 
-fn log_only(rx: &Receiver<LaunchEvent>) {
+pub(super) fn log_only(rx: &Receiver<LaunchEvent>) {
     let (mut card, mut journal) = (Card::default(), Journal::default());
     loop {
         match rx.recv_timeout(TICK) {

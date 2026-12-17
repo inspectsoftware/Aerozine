@@ -1,7 +1,11 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::core::{HSTRING, Interface, PCWSTR, Result};
+
+use super::loader;
 
 type Ranges = &'static [(u32, u32)];
 
@@ -54,7 +58,9 @@ const SUBSETS: [(&[u8], Ranges); 5] = [
     (include_bytes!("../../fonts/geist-cyrillic-ext-wght-normal.woff2"), CYRILLIC_EXT),
 ];
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+const MAX_LAYOUT_CACHE: usize = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Align {
     Start,
     End,
@@ -117,8 +123,44 @@ impl Style {
         self.tracking = t;
         self
     }
+
+    fn key(self) -> StyleKey {
+        StyleKey {
+            size: (self.size * 100.0).round() as u32,
+            weight: self.weight,
+            max_w: (self.max_w * 10.0).round() as u32,
+            lines: self.lines,
+            line_h: self.line_h.map_or(0, |h| (h * 100.0).round() as u32),
+            tracking: (self.tracking * 100.0).round() as i32,
+            tnum: self.tnum,
+            align: self.align,
+            hug: self.hug,
+            ltr: self.ltr,
+        }
+    }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct StyleKey {
+    size: u32,
+    weight: u16,
+    max_w: u32,
+    lines: u32,
+    line_h: u32,
+    tracking: i32,
+    tnum: bool,
+    align: Align,
+    hug: bool,
+    ltr: bool,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct LayoutKey {
+    text: String,
+    style: StyleKey,
+}
+
+#[derive(Clone)]
 pub struct Text {
     pub layout: IDWriteTextLayout,
     pub left: f32,
@@ -128,44 +170,67 @@ pub struct Text {
 
 type FormatKey = (u32, u16, u8, bool, bool);
 
-pub struct Fonts {
+struct SharedFonts {
     dw: IDWriteFactory5,
     family: HSTRING,
     collection: IDWriteFontCollection1,
     fallback: IDWriteFontFallback,
+    tnum: IDWriteTypography,
     ascent: f32,
     descent: f32,
-    locale: HSTRING,
-    language: String,
-    rtl: bool,
-    formats: RefCell<Vec<(FormatKey, IDWriteTextFormat)>>,
     _loader: IDWriteInMemoryFontFileLoader,
 }
 
-impl Drop for Fonts {
-    fn drop(&mut self) {
-        // SAFETY: the loader was registered on this process-wide factory in `new` and is unregistered once, here.
-        let _ = unsafe { self.dw.UnregisterFontFileLoader(&self._loader) };
+// SAFETY: DirectWrite shared factory, font collections, fallbacks, and typography objects are free-threaded COM objects.
+unsafe impl Send for SharedFonts {}
+// SAFETY: as above; all fields are immutable after initialization.
+unsafe impl Sync for SharedFonts {}
+
+fn unpack_woff2_bytes(dw: &IDWriteFactory5, woff2: &[u8]) -> Result<Vec<u8>> {
+    // SAFETY: DirectWrite unpacks static WOFF2 slice into a stream; fragment is copied before release.
+    unsafe {
+        let stream = dw.UnpackFontFile(DWRITE_CONTAINER_TYPE_WOFF2, woff2.as_ptr().cast(), woff2.len() as u32)?;
+        let size = stream.GetFileSize()? as usize;
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let (mut at, mut context) = (std::ptr::null_mut(), std::ptr::null_mut());
+        stream.ReadFileFragment(&mut at, 0, size as u64, &mut context)?;
+        let bytes = if at.is_null() {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(at.cast::<u8>(), size).to_vec()
+        };
+        stream.ReleaseFileFragment(context);
+        Ok(bytes)
     }
 }
 
-impl Fonts {
-    pub fn new(language: &str, rtl: bool) -> Result<Self> {
-        // SAFETY: plain DirectWrite factory calls; every pointer handed over lives for the call.
+fn shared_fonts() -> Result<&'static SharedFonts> {
+    static SHARED: OnceLock<Result<SharedFonts>> = OnceLock::new();
+    match SHARED.get_or_init(|| {
+        let dw = loader::dwrite_create_factory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let unpacked: Vec<Vec<u8>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = SUBSETS
+                .iter()
+                .map(|&(woff2, _)| {
+                    scope.spawn(move || {
+                        let f = loader::dwrite_create_factory(DWRITE_FACTORY_TYPE_SHARED)?;
+                        unpack_woff2_bytes(&f, woff2)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(windows::core::Error::empty()))).collect::<Result<Vec<_>>>()
+        })?;
+        // SAFETY: one process-wide in-memory font loader registered once for the process lifetime; font buffers are copied by DirectWrite.
         unsafe {
-            let dw: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let loader = dw.CreateInMemoryFontFileLoader()?;
             dw.RegisterFontFileLoader(&loader)?;
-            let mut collections = Vec::with_capacity(SUBSETS.len());
-            for (woff2, _) in SUBSETS {
-                let stream = dw.UnpackFontFile(DWRITE_CONTAINER_TYPE_WOFF2, woff2.as_ptr().cast(), woff2.len() as u32)?;
-                let size = stream.GetFileSize()?;
-                let (mut at, mut context) = (std::ptr::null_mut(), std::ptr::null_mut());
-                stream.ReadFileFragment(&mut at, 0, size, &mut context)?;
-                let file = loader.CreateInMemoryFontFileReference(&dw, at, size as u32, None);
-                stream.ReleaseFileFragment(context);
+            let mut collections = Vec::with_capacity(unpacked.len());
+            for bytes in &unpacked {
+                let file = loader.CreateInMemoryFontFileReference(&dw, bytes.as_ptr().cast(), bytes.len() as u32, None)?;
                 let builder = dw.CreateFontSetBuilder()?;
-                builder.AddFontFile(&file?)?;
+                builder.AddFontFile(&file)?;
                 collections.push(dw.CreateFontCollectionFromFontSet(&builder.CreateFontSet()?)?);
             }
             let first = collections[0].GetFontFamily(0)?;
@@ -183,20 +248,60 @@ impl Fonts {
                 builder.AddMapping(&ranges, &[family.as_ptr()], collection, PCWSTR::null(), PCWSTR::null(), 1.0)?;
             }
             builder.AddMappings(&dw.GetSystemFontFallback()?)?;
-            Ok(Self {
+            let tnum = dw.CreateTypography()?;
+            tnum.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 })?;
+            Ok(SharedFonts {
                 fallback: builder.CreateFontFallback()?,
                 collection: collections.swap_remove(0),
                 family,
+                tnum,
                 ascent: f32::from(metrics.ascent) / em,
                 descent: f32::from(metrics.descent) / em,
-                locale: HSTRING::from(if language.is_empty() { "en-us" } else { language }),
-                language: language.to_owned(),
-                rtl,
-                formats: RefCell::default(),
                 dw,
                 _loader: loader,
             })
         }
+    }) {
+        Ok(s) => Ok(s),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+pub fn prewarm() {
+    let _ = shared_fonts();
+}
+
+pub struct Fonts {
+    shared: &'static SharedFonts,
+    locale: HSTRING,
+    language: String,
+    rtl: bool,
+    formats: RefCell<Vec<(FormatKey, IDWriteTextFormat)>>,
+    layouts: RefCell<HashMap<LayoutKey, Text>>,
+}
+
+impl Fonts {
+    pub fn new(language: &str, rtl: bool) -> Result<Self> {
+        let shared = shared_fonts()?;
+        Ok(Self {
+            shared,
+            locale: HSTRING::from(if language.is_empty() { "en-us" } else { language }),
+            language: language.to_owned(),
+            rtl,
+            formats: RefCell::default(),
+            layouts: RefCell::new(HashMap::with_capacity(32)),
+        })
+    }
+
+    pub fn set_language(&mut self, language: &str, rtl: bool) {
+        if self.language == language && self.rtl == rtl {
+            return;
+        }
+        self.language = language.to_owned();
+        self.locale = HSTRING::from(if language.is_empty() { "en-us" } else { language });
+        self.rtl = rtl;
+        self.formats.borrow_mut().clear();
+        self.layouts.borrow_mut().clear();
     }
 
     pub fn language(&self) -> &str {
@@ -212,16 +317,15 @@ impl Fonts {
         if let Some((_, f)) = self.formats.borrow().iter().find(|(k, _)| *k == key) {
             return Ok(f.clone());
         }
-        // SAFETY: DirectWrite calls on objects this struct owns.
+        let s = self.shared;
+        // SAFETY: DirectWrite calls on the shared factory and collections owned for process lifetime.
         let format = unsafe {
             let axes = [DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT, value: f32::from(weight) }];
-            let format: IDWriteTextFormat = match self.dw.cast::<IDWriteFactory6>() {
-                Ok(dw6) => dw6.CreateTextFormat(&self.family, &self.collection, &axes, size, &self.locale)?.cast()?,
-                Err(_) => {
-                    self.dw.CreateTextFormat(&self.family, &self.collection, DWRITE_FONT_WEIGHT(i32::from(weight)), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, &self.locale)?
-                }
+            let format: IDWriteTextFormat = match s.dw.cast::<IDWriteFactory6>() {
+                Ok(dw6) => dw6.CreateTextFormat(&s.family, &s.collection, &axes, size, &self.locale)?.cast()?,
+                Err(_) => s.dw.CreateTextFormat(&s.family, &s.collection, DWRITE_FONT_WEIGHT(i32::from(weight)), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, &self.locale)?,
             };
-            format.cast::<IDWriteTextFormat1>()?.SetFontFallback(&self.fallback)?;
+            format.cast::<IDWriteTextFormat1>()?.SetFontFallback(&s.fallback)?;
             if rtl {
                 format.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
             }
@@ -232,7 +336,7 @@ impl Fonts {
             })?;
             format.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP })?;
             let trimming = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
-            format.SetTrimming(&trimming, &self.dw.CreateEllipsisTrimmingSign(&format)?)?;
+            format.SetTrimming(&trimming, &s.dw.CreateEllipsisTrimmingSign(&format)?)?;
             format
         };
         self.formats.borrow_mut().push((key, format.clone()));
@@ -240,6 +344,10 @@ impl Fonts {
     }
 
     pub fn layout(&self, text: &str, st: Style) -> Result<Text> {
+        let key = LayoutKey { text: text.to_owned(), style: st.key() };
+        if let Some(hit) = self.layouts.borrow().get(&key) {
+            return Ok(hit.clone());
+        }
         let wide: Vec<u16> = text.encode_utf16().collect();
         let rtl = self.rtl && !st.ltr;
         let align = match (self.rtl && st.ltr, st.align) {
@@ -249,22 +357,21 @@ impl Fonts {
         };
         let format = self.format(st.size, st.weight, align, st.lines > 1, rtl)?;
         let all = DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 };
+        let s = self.shared;
         // SAFETY: DirectWrite calls on a layout created here.
-        unsafe {
+        let built = unsafe {
             let max_h = st.line_h.map_or(10_000.0, |h| h * st.lines as f32 + 0.5);
-            let layout = self.dw.CreateTextLayout(&wide, &format, st.max_w, max_h)?;
+            let layout = s.dw.CreateTextLayout(&wide, &format, st.max_w, max_h)?;
             if let Some(h) = st.line_h {
-                let a = self.ascent * st.size;
-                let baseline = (h - (self.ascent + self.descent) * st.size) / 2.0 + a;
+                let a = s.ascent * st.size;
+                let baseline = (h - (s.ascent + s.descent) * st.size) / 2.0 + a;
                 layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, h, baseline)?;
             }
             if st.tracking != 0.0 {
                 layout.cast::<IDWriteTextLayout1>()?.SetCharacterSpacing(0.0, st.tracking, 0.0, all)?;
             }
             if st.tnum {
-                let t = self.dw.CreateTypography()?;
-                t.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 })?;
-                layout.SetTypography(&t, all)?;
+                layout.SetTypography(&s.tnum, all)?;
             }
             let mut m = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut m)?;
@@ -273,11 +380,17 @@ impl Fonts {
                 layout.GetMetrics(&mut m)?;
             }
             let h = st.line_h.map_or(m.height, |line| line * (m.lineCount.min(st.lines)) as f32);
-            Ok(Text { layout, left: m.left, w: m.width.min(st.max_w), h })
+            Text { layout, left: m.left, w: m.width.min(st.max_w), h }
+        };
+        let mut cache = self.layouts.borrow_mut();
+        if cache.len() >= MAX_LAYOUT_CACHE {
+            cache.clear();
         }
+        cache.insert(key, built.clone());
+        Ok(built)
     }
 
     pub fn line_height(&self, size: f32) -> f32 {
-        (self.ascent + self.descent) * size
+        (self.shared.ascent + self.shared.descent) * size
     }
 }

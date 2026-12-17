@@ -173,6 +173,10 @@ impl Motion {
         let fading = self.seen.iter().any(|&(_, at)| now - at < ARRIVE_MS) || self.status.is_some_and(|(_, at)| now - at < ARRIVE_MS);
         now - self.shown_at < ENTER_MS || self.exit_at.is_some_and(|at| now >= at) || fading
     }
+
+    pub fn exit_in_ms(&self, now: i64) -> Option<i64> {
+        self.exit_at.map(|at| (at - now).max(0))
+    }
 }
 
 #[cfg(test)]

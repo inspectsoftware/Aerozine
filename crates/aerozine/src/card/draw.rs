@@ -1,19 +1,22 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Direct2D::{ID2D1Effect, ID2D1PathGeometry};
+use windows::Win32::Graphics::Direct2D::{ID2D1Brush, ID2D1Geometry, ID2D1PathGeometry};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::core::{Interface, Result};
 use windows_numerics::Matrix3x2;
 
-use super::gfx::{Gfx, Image, rect, rounded, v};
+use super::Look;
+use super::gfx::{BakedShadow, Gfx, Image, rect, rotation_around, rounded, scale_around, v};
 use super::look::{self, Rgba, Tokens};
-use crate::brand::Brand;
-use crate::model::{Card, Failure, Server, Stage};
-use crate::strings;
 use super::motion::{Fade, Key, Motion};
 use super::path::{Pt, icons, seal};
 use super::text::{Align, Style, Text};
+use super::wic::{self, DecodedImage, Lookup};
+use crate::brand::Brand;
+use crate::model::{Card, Failure, Server, Stage};
+use crate::strings;
 
 pub const W: f32 = 480.0;
 pub const SLOT_H: f32 = 520.0;
@@ -151,6 +154,7 @@ struct Geo {
     seal: ID2D1PathGeometry,
     diamond: ID2D1PathGeometry,
     mark: Vec<MarkLayer>,
+    mark_ptr: usize,
     view: f32,
 }
 
@@ -168,9 +172,27 @@ impl Geo {
             seal: g.polygon(&seal(16, 6.7, 5.5, Pt(8.0, 8.0)))?,
             diamond: g.polygon(&[Pt(6.0, 1.6), Pt(10.4, 6.0), Pt(6.0, 10.4), Pt(1.6, 6.0)])?,
             mark: brand.mark.iter().map(|l| Ok((g.geometry(l.shapes)?, Rgba::hex(l.color), l.turn))).collect::<Result<_>>()?,
+            mark_ptr: brand.mark.as_ptr() as usize,
             view: brand.view,
         })
     }
+
+    fn set_brand(&mut self, g: &Gfx, brand: &Brand) -> Result<()> {
+        let ptr = brand.mark.as_ptr() as usize;
+        if self.mark_ptr == ptr && (self.view - brand.view).abs() < f32::EPSILON {
+            return Ok(());
+        }
+        self.mark = brand.mark.iter().map(|l| Ok((g.geometry(l.shapes)?, Rgba::hex(l.color), l.turn))).collect::<Result<_>>()?;
+        self.mark_ptr = ptr;
+        self.view = brand.view;
+        Ok(())
+    }
+}
+
+struct Picture {
+    path: PathBuf,
+    image: Option<Image>,
+    decoded: Option<Arc<DecodedImage>>,
 }
 
 pub struct Painter {
@@ -180,17 +202,15 @@ pub struct Painter {
     geo: Geo,
     images: Vec<Picture>,
     awaiting_gpu: bool,
-    shadows: Vec<((u32, u32), ID2D1Effect)>,
-    icon_shadow: Option<ID2D1Effect>,
+    shadows: Vec<((u32, u32), BakedShadow)>,
+    icon_shadow: Option<BakedShadow>,
+    card_shape: Option<(u32, u32, ID2D1Geometry)>,
+    banner_placeholder: Option<ID2D1Brush>,
+    banner_fade: Option<ID2D1Brush>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
     pub hits: Vec<(Hit, D2D_RECT_F)>,
     pub card_rect: D2D_RECT_F,
     can_open: bool,
-}
-
-struct Picture {
-    path: PathBuf,
-    image: Option<Image>,
-    pixels: Option<image::RgbaImage>,
 }
 
 pub struct Frame<'a> {
@@ -204,7 +224,50 @@ impl Painter {
         let geo = Geo::new(&gfx, brand)?;
         let words = Words::new(gfx.fonts.language(), &brand.name);
         let awaiting_gpu = gfx.warp;
-        Ok(Self { gfx, t, words, geo, images: Vec::new(), awaiting_gpu, shadows: Vec::new(), icon_shadow: None, hits: Vec::new(), card_rect: rect(0.0, 0.0, 0.0, 0.0), can_open: brand.open.is_some() })
+        Ok(Self {
+            gfx,
+            t,
+            words,
+            geo,
+            images: Vec::new(),
+            awaiting_gpu,
+            shadows: Vec::new(),
+            icon_shadow: None,
+            card_shape: None,
+            banner_placeholder: None,
+            banner_fade: None,
+            wake: None,
+            hits: Vec::with_capacity(8),
+            card_rect: rect(0.0, 0.0, 0.0, 0.0),
+            can_open: brand.open.is_some(),
+        })
+    }
+
+    pub fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.wake = Some(wake);
+    }
+
+    pub fn reconfigure(&mut self, look: &Look, brand: &Brand, windows_light: bool) -> Result<()> {
+        let language = if look.language.is_empty() { "en" } else { look.language.as_str() };
+        let rtl = language.starts_with("ar");
+        self.gfx.fonts.set_language(language, rtl);
+        let next_tokens = Tokens::of(look, windows_light);
+        if next_tokens != self.t {
+            self.t = next_tokens;
+            self.shadows.clear();
+            self.icon_shadow = None;
+            self.card_shape = None;
+            self.banner_placeholder = None;
+            self.banner_fade = None;
+        }
+        if self.words.language != language || self.words.app != brand.name {
+            self.words = Words::new(language, &brand.name);
+        }
+        self.geo.set_brand(&self.gfx, brand)?;
+        self.can_open = brand.open.is_some();
+        self.images.clear();
+        self.hits.clear();
+        Ok(())
     }
 
     fn rtl(&self) -> bool {
@@ -216,42 +279,87 @@ impl Painter {
     }
 
     fn image(&mut self, path: &Path) -> Option<&Image> {
-        if !self.images.iter().any(|p| p.path == path) {
-            let pixels = image::open(path).ok().map(|i| i.to_rgba8());
-            let image = pixels.as_ref().and_then(|px| self.gfx.image(px).ok());
-            if image.is_none() {
-                log::debug!("launch card: an image didn't decode");
-            }
-            self.images.push(Picture { path: path.to_owned(), image, pixels: pixels.filter(|_| self.awaiting_gpu) });
+        if let Some(idx) = self.images.iter().position(|p| p.path == path) {
+            return self.images[idx].image.as_ref();
         }
-        self.images.iter().find(|p| p.path == path).and_then(|p| p.image.as_ref())
+        let decoded = match &self.wake {
+            Some(wake) => match wic::lookup_or_decode_async(path, wake.clone()) {
+                Lookup::Ready(img) => img,
+                Lookup::Pending => return None,
+            },
+            None => wic::decode_sync(path),
+        };
+        let image = decoded.as_ref().and_then(|d| self.gfx.image_pbgra(d.w, d.h, &d.pbgra).ok());
+        if image.is_none() {
+            log::debug!("launch card: an image didn't decode");
+        }
+        self.images.push(Picture { path: path.to_owned(), image, decoded: decoded.filter(|_| self.awaiting_gpu) });
+        self.images.last().and_then(|p| p.image.as_ref())
     }
 
     pub fn switch(&mut self, gpu: Option<&ID3D11Device>) -> Result<()> {
         self.awaiting_gpu = false;
-        let adopted = gpu.map_or(Ok(()), |d3d| self.gfx.adopt(d3d));
+        let adopted = gpu.map_or(Ok(()), |d3d| self.gfx.adopt(d3d, false));
         for p in &mut self.images {
-            let pixels = p.pixels.take();
+            let decoded = p.decoded.take();
             if gpu.is_some() && adopted.is_ok() {
-                p.image = pixels.and_then(|px| self.gfx.image(&px).ok());
+                p.image = decoded.and_then(|d| self.gfx.image_pbgra(d.w, d.h, &d.pbgra).ok());
             }
         }
         self.reset_device_caches();
         adopted
     }
 
-    fn shadow(&mut self, w: f32, h: f32, radius: f32, blur: f32, c: Rgba) -> Option<ID2D1Effect> {
+    pub fn adopt_new_device(&mut self, d3d: &ID3D11Device, warp: bool) -> Result<()> {
+        self.awaiting_gpu = warp;
+        self.gfx.adopt(d3d, warp)?;
+        self.images.clear();
+        self.reset_device_caches();
+        Ok(())
+    }
+
+    fn shadow(&mut self, w: f32, h: f32, radius: f32, blur: f32, c: Rgba) -> Option<BakedShadow> {
         let key = ((w * 10.0) as u32 ^ ((blur as u32) << 24), (h * 10.0) as u32 ^ (((self.gfx.dpi() as u32) & 0xff) << 24));
-        if let Some((_, fx)) = self.shadows.iter().find(|(k, _)| *k == key) {
-            return Some(fx.clone());
+        if let Some((_, baked)) = self.shadows.iter().find(|(k, _)| *k == key) {
+            return Some(baked.clone());
         }
-        let fx = self.gfx.shadow(w, h, radius, blur, c).inspect_err(|e| log::debug!("launch card: no shadow: {e}")).ok()?;
-        self.shadows.push((key, fx.clone()));
-        Some(fx)
+        let baked = self.gfx.bake_shadow(w, h, radius, blur, c).inspect_err(|e| log::debug!("launch card: no shadow: {e}")).ok()?;
+        self.shadows.push((key, baked.clone()));
+        Some(baked)
+    }
+
+    fn cached_shadow(&self, w: f32, h: f32, blur: f32) -> Option<BakedShadow> {
+        let key = ((w * 10.0) as u32 ^ ((blur as u32) << 24), (h * 10.0) as u32 ^ (((self.gfx.dpi() as u32) & 0xff) << 24));
+        self.shadows.iter().find(|(k, _)| *k == key).map(|(_, b)| b.clone())
+    }
+
+    pub fn prepare(&mut self, card: &Card) {
+        let h = self.height(card);
+        let r = self.t.r(22.0);
+        let _ = self.shadow(W - 24.0, h - 24.0, (r - 12.0).max(0.0), 80.0, self.t.shadow);
+        if self.icon_shadow.is_none() {
+            self.icon_shadow = self.shadow(ICON, ICON, self.t.r(18.0), 20.0, BLACK.alpha(0.4));
+        }
+    }
+
+    fn card_clip(&mut self, h: f32, r: f32) -> Result<ID2D1Geometry> {
+        let (hk, rk) = ((h * 10.0) as u32, (r * 10.0) as u32);
+        if let Some((ch, cr, ref g)) = self.card_shape
+            && ch == hk
+            && cr == rk
+        {
+            return Ok(g.clone());
+        }
+        let g = self.gfx.round_geometry(&rounded(0.0, 0.0, W, h, r))?;
+        self.card_shape = Some((hk, rk, g.clone()));
+        Ok(g)
     }
 
     pub fn reset_device_caches(&mut self) {
         self.shadows.clear();
+        self.icon_shadow = None;
+        self.banner_placeholder = None;
+        self.banner_fade = None;
     }
 
     fn layout(&self, s: &str, st: Style) -> Option<Text> {
@@ -273,23 +381,28 @@ impl Painter {
         let (left, top) = (SIDE, TOP + (SLOT_H - h) / 2.0);
         let (opacity, dy, scale) = m.card(f.now);
         let centre = v(left + W / 2.0, top + h / 2.0);
-        let place = Matrix3x2::translation(left, top) * Matrix3x2::scale_around(scale, scale, centre) * Matrix3x2::translation(0.0, dy);
+        let place = Matrix3x2::translation(left, top) * scale_around(scale, scale, centre) * Matrix3x2::translation(0.0, dy);
         self.card_rect = rect(left, top, W, h);
         self.hits.clear();
         let r = self.t.r(22.0);
-        let card_shape = self.gfx.round_geometry(&rounded(0.0, 0.0, W, h, r))?;
-        let shadow = self.shadow(W - 24.0, h - 24.0, (r - 12.0).max(0.0), 80.0, self.t.shadow);
-        self.icon_shadow = self.shadow(ICON, ICON, self.t.r(18.0), 20.0, BLACK.alpha(0.4));
+        let card_shape = self.card_clip(h, r)?;
+        let shadow = self.cached_shadow(W - 24.0, h - 24.0, 80.0);
         let before = self.gfx.push_transform(place);
-        self.gfx.push_layer(None, opacity);
-        if let Some(fx) = &shadow {
-            self.gfx.draw_effect(fx, 12.0, 12.0 + 32.0);
+        let outer_bounds = rect(-SIDE, -TOP, W + 2.0 * SIDE, h + TOP + BOTTOM);
+        let has_outer = opacity < 0.999;
+        if has_outer {
+            self.gfx.push_layer(outer_bounds, None, opacity);
+        }
+        if let Some(sh) = &shadow {
+            self.gfx.draw_shadow(sh, 12.0, 12.0 + 32.0);
         }
         self.gfx.stroke_round(&rounded(-0.5, -0.5, W + 1.0, h + 1.0, r + 0.5), self.t.line, 1.0);
-        self.gfx.push_layer(Some(&card_shape), 1.0);
+        self.gfx.push_layer(rect(0.0, 0.0, W, h), Some(&card_shape), 1.0);
         let result = self.body(f, m, h);
         self.gfx.pop_layer();
-        self.gfx.pop_layer();
+        if has_outer {
+            self.gfx.pop_layer();
+        }
         self.gfx.restore(before);
         m.painted();
         result
@@ -317,20 +430,30 @@ impl Painter {
 
     fn banner(&mut self, card: &Card, m: &mut Motion, now: i64) -> Result<()> {
         let t = self.t;
-        let (sin, cos) = (160f32.to_radians().sin(), 160f32.to_radians().cos());
-        let len = W * sin.abs() + BANNER_H * cos.abs();
-        let (cx, cy, dx, dy) = (W / 2.0, BANNER_H / 2.0, sin * len / 2.0, -cos * len / 2.0);
-        let placeholder = self.gfx.gradient(&[(0.0, t.s3), (0.7, t.s1)], v(cx - dx, cy - dy), v(cx + dx, cy + dy))?;
         let area = rect(0.0, 0.0, W, BANNER_H);
-        self.gfx.fill_with(area, &placeholder.cast()?);
+        if self.banner_placeholder.is_none() {
+            let (sin, cos) = (160f32.to_radians().sin(), 160f32.to_radians().cos());
+            let len = W * sin.abs() + BANNER_H * cos.abs();
+            let (cx, cy, dx, dy) = (W / 2.0, BANNER_H / 2.0, sin * len / 2.0, -cos * len / 2.0);
+            let b: ID2D1Brush = self.gfx.gradient(&[(0.0, t.s3), (0.7, t.s1)], v(cx - dx, cy - dy), v(cx + dx, cy + dy))?.cast()?;
+            self.banner_placeholder = Some(b);
+        }
+        if let Some(placeholder) = &self.banner_placeholder {
+            self.gfx.fill_with(area, placeholder);
+        }
         let img = card.game.as_ref().and_then(|g| g.banner.clone()).and_then(|p| self.image(&p).cloned());
         if let Some(fade) = m.arrival(Key::Banner, img.is_some(), now)
             && let Some(img) = img
         {
             self.gfx.cover(&img, area, fade.opacity);
         }
-        let fade = self.gfx.gradient(&[(0.4, t.float.alpha(0.0)), (1.0, t.float)], v(0.0, 0.0), v(0.0, BANNER_H))?;
-        self.gfx.fill_with(area, &fade.cast()?);
+        if self.banner_fade.is_none() {
+            let b: ID2D1Brush = self.gfx.gradient(&[(0.4, t.float.alpha(0.0)), (1.0, t.float)], v(0.0, 0.0), v(0.0, BANNER_H))?.cast()?;
+            self.banner_fade = Some(b);
+        }
+        if let Some(fade) = &self.banner_fade {
+            self.gfx.fill_with(area, fade);
+        }
         Ok(())
     }
 
@@ -341,10 +464,6 @@ impl Painter {
         let w = 4.0 + 20.0 + 7.0 + name.w + 12.0;
         let (x, y) = (self.x(12.0, w), 12.0 + fade.rise);
         let r = self.t.r(14.0);
-        self.gfx.layer(None, fade.opacity, || {
-            self.gfx.fill_round(&rounded(x, y, w, 28.0, r), Rgba(10.0 / 255.0, 10.0 / 255.0, 10.0 / 255.0, 0.6));
-            self.gfx.stroke_round(&rounded(x + 0.5, y + 0.5, w - 1.0, 27.0, r - 0.5), WHITE.alpha(0.14), 1.0);
-        });
         let avatar_x = self.x(12.0 + 4.0, 20.0);
         let (ax, ay) = (avatar_x + 10.0, y + 14.0);
         let swatch = look::swatch(a.color.as_deref(), a.user_id);
@@ -352,7 +471,9 @@ impl Painter {
         let shot_fade = m.arrival(Key::Headshot, headshot.is_some(), now);
         let initials = self.layout(&look::initials(&a.name), Style::new(9.0, 600).width(20.0).align(Align::Center));
         let text_x = self.x(12.0 + 4.0 + 20.0 + 7.0, name.w);
-        self.gfx.layer(None, fade.opacity, || {
+        self.gfx.layer(rect(x - 1.0, y - 1.0, w + 2.0, 30.0), None, fade.opacity, || {
+            self.gfx.fill_round(&rounded(x, y, w, 28.0, r), Rgba(10.0 / 255.0, 10.0 / 255.0, 10.0 / 255.0, 0.6));
+            self.gfx.stroke_round(&rounded(x + 0.5, y + 0.5, w - 1.0, 27.0, r - 0.5), WHITE.alpha(0.14), 1.0);
             self.gfx.circle(ax, ay, 10.0, swatch);
             let shot = shot_fade.map_or(0.0, |s| s.opacity);
             if shot < 1.0
@@ -360,10 +481,8 @@ impl Painter {
             {
                 self.gfx.text(i, avatar_x, ay - i.h / 2.0, look::ink(swatch).alpha(1.0 - shot));
             }
-            if let Some(img) = &headshot
-                && let Err(e) = self.gfx.image_circle(img, ax, ay, 10.0, shot)
-            {
-                log::debug!("launch card: headshot not drawn: {e}");
+            if let Some(img) = &headshot {
+                self.gfx.image_circle(img, ax, ay, 10.0, shot);
             }
             self.gfx.text(&name, text_x, y + 14.0 - name.h / 2.0, WHITE);
         });
@@ -385,8 +504,8 @@ impl Painter {
         let t = self.t;
         let x = self.x(PAD, ICON);
         let r = t.r(18.0);
-        if let Some(fx) = &self.icon_shadow {
-            self.gfx.draw_effect(fx, x, ICON_Y + 8.0);
+        if let Some(sh) = &self.icon_shadow {
+            self.gfx.draw_shadow(sh, x, ICON_Y + 8.0);
         }
         self.gfx.fill_round(&rounded(x - 3.0, ICON_Y - 3.0, ICON + 6.0, ICON + 6.0, r + 3.0), t.float);
         self.gfx.fill_round(&rounded(x, ICON_Y, ICON, ICON, r), Rgba::hex(0x1c1c1e));
@@ -395,7 +514,7 @@ impl Painter {
         self.gfx.with(Matrix3x2::scale(scale, scale) * Matrix3x2::translation(x + inset, ICON_Y + inset), || {
             for (shape, color, turn) in &self.geo.mark {
                 match turn {
-                    Some((deg, Pt(cx, cy))) => self.gfx.with(Matrix3x2::rotation_around(*deg, v(*cx, *cy)), || self.gfx.fill(shape, *color)),
+                    Some((deg, Pt(cx, cy))) => self.gfx.with(rotation_around(*deg, v(*cx, *cy)), || self.gfx.fill(shape, *color)),
                     None => self.gfx.fill(shape, *color),
                 }
             }
@@ -405,7 +524,7 @@ impl Painter {
         if let Some(fade) = m.arrival(Key::Icon, img.is_some(), now)
             && let Some(img) = img
         {
-            self.gfx.image_round(&img, &rounded(x, ICON_Y, ICON, ICON, r), fade.opacity)?;
+            self.gfx.image_round(&img, &rounded(x, ICON_Y, ICON, ICON, r), fade.opacity);
         }
         Ok(())
     }
@@ -415,11 +534,11 @@ impl Painter {
         self.gfx.fill_round(&rounded(x, y, w, h, self.t.r(6.0)), self.t.skeleton);
     }
 
-    fn faded(&self, fade: Fade, draw: impl FnOnce(f32)) {
-        if fade.opacity >= 1.0 {
+    fn faded(&self, bounds: D2D_RECT_F, fade: Fade, draw: impl FnOnce(f32)) {
+        if fade.opacity >= 0.999 {
             draw(0.0);
         } else {
-            self.gfx.layer(None, fade.opacity, || draw(fade.rise));
+            self.gfx.layer(bounds, None, fade.opacity, || draw(fade.rise));
         }
     }
 
@@ -437,8 +556,9 @@ impl Painter {
         let name_layout = name.as_ref().and_then(|n| self.layout(n, Style::new(20.0, 600).width(TEXT_W).lines(2, 24.0).tracking(-0.3)));
         let lines = name_layout.as_ref().map_or(1.0, |l| (l.h / 24.0).round().max(1.0));
         let name_y = if has_sub { NAME_Y - 24.0 * (lines - 1.0) } else { ID_BOTTOM - 24.0 * lines };
+        let name_x = self.x(TEXT_X, TEXT_W);
         match (&name_layout, m.arrival(Key::Name, name_layout.is_some(), now)) {
-            (Some(l), Some(fade)) => self.faded(fade, |rise| self.gfx.text(l, self.x(TEXT_X, TEXT_W), name_y + rise, t.fg)),
+            (Some(l), Some(fade)) => self.faded(rect(name_x - 2.0, name_y - 2.0, TEXT_W + 4.0, l.h + 10.0), fade, |rise| self.gfx.text(l, name_x, name_y + rise, t.fg)),
             _ => self.skeleton(TEXT_X, NAME_Y + 3.0, 220.0, 18.0),
         }
         let seal_room = if creator.as_ref().is_some_and(|c| c.1) { 15.0 } else { 0.0 };
@@ -448,7 +568,7 @@ impl Painter {
                 let box_x = self.x(TEXT_X, TEXT_W - seal_room);
                 let seal_x = if self.rtl() { box_x + l.left - 3.0 - 12.0 } else { box_x + l.left + l.w + 3.0 };
                 let verified = creator.as_ref().is_some_and(|c| c.1);
-                self.faded(fade, |rise| {
+                self.faded(rect(self.x(TEXT_X, TEXT_W) - 2.0, CREATOR_Y - 2.0, TEXT_W + 4.0, sub_h + 10.0), fade, |rise| {
                     let y = CREATOR_Y + rise + (sub_h - l.h) / 2.0;
                     self.gfx.text(&l, box_x, y, t.fg3);
                     if verified {
@@ -514,10 +634,11 @@ impl Painter {
                 Some(key) => m.arrival(key, value.is_some(), now),
                 None => value.as_ref().map(|_| Fade::FULL),
             };
+            let vx = self.x(tx + 12.0, TILE_W - 24.0);
             match (value, fade) {
                 (Some(text), Some(fade)) => {
                     if let Some(l) = self.layout(&text, st) {
-                        self.faded(fade, |rise| self.gfx.text(&l, self.x(tx + 12.0, TILE_W - 24.0), vy + rise, t.fg));
+                        self.faded(rect(vx - 2.0, vy - 2.0, TILE_W - 20.0, value_h + 10.0), fade, |rise| self.gfx.text(&l, vx, vy + rise, t.fg));
                     }
                 }
                 _ => self.skeleton(tx + 12.0, vy + (value_h - 12.15) / 2.0, skeleton, 12.15),

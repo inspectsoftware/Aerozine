@@ -1,6 +1,6 @@
 [package]
 name = "aerozine"
-description = "A fast Roblox launch card: game, server and join progress, drawn natively"
+description = "A fast Roblox launcher and native launch card for Windows"
 readme = "../../README.md"
 version.workspace = true
 authors.workspace = true
@@ -11,11 +11,13 @@ repository.workspace = true
 
 [dependencies]
 log = "0.4"
+md-5 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 time = { version = "0.3", features = ["parsing"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json"] }
-tokio = { version = "1.54.1", features = ["macros", "rt"] }
+tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "net", "io-util"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(windows)'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -32,9 +34,23 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Dxgi",
   "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",
+  "Win32_Graphics_Imaging",
+  "Win32_Networking_WinSock",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Security_Cryptography",
+  "Win32_Security_Cryptography_Catalog",
+  "Win32_Security_Cryptography_Sip",
+  "Win32_Security_WinTrust",
+  "Win32_Storage_FileSystem",
   "Win32_System_Com",
+  "Win32_System_IO",
   "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_Pipes",
   "Win32_System_Registry",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
   "Win32_UI_Accessibility",
   "Win32_UI_HiDpi",
   "Win32_UI_Input_KeyboardAndMouse",
@@ -44,3 +60,6 @@ windows = { version = "0.62", features = [
 
 [[example]]
 name = "card"
+
+[[example]]
+name = "bench"

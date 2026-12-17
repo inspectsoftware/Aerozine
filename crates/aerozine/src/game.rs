@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 
 use serde::de::DeserializeOwned;
@@ -11,6 +13,8 @@ const DIR: &str = "splash-cache";
 const FRESH_MS: i64 = 24 * 60 * 60 * 1000;
 const KEEP_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const MAX_GAMES: usize = 200;
+const MAX_MEM_GAMES: usize = 128;
+const PRUNE_EVERY_MS: i64 = 10 * 60 * 1000;
 const MAX_IMAGE_BYTES: u64 = 4_000_000;
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -22,6 +26,15 @@ struct Stored {
     fetched_at: i64,
     #[serde(flatten)]
     game: Game,
+}
+
+type GameCache = HashMap<(PathBuf, i64), (Game, i64)>;
+
+static MEM_CACHE: OnceLock<RwLock<GameCache>> = OnceLock::new();
+static LAST_PRUNE_MS: AtomicI64 = AtomicI64::new(0);
+
+fn mem_cache() -> &'static RwLock<GameCache> {
+    MEM_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 pub fn headshot_file(data_dir: &Path, user_id: i64) -> PathBuf {
@@ -41,20 +54,42 @@ fn banner_file(dir: &Path, place_id: i64) -> PathBuf {
 }
 
 pub fn cached(data_dir: &Path, place_id: i64, now_ms: i64) -> Option<(Game, bool)> {
+    let key = (data_dir.to_path_buf(), place_id);
+    if let Ok(guard) = mem_cache().read()
+        && let Some((game, fetched_at)) = guard.get(&key)
+    {
+        return Some((game.clone(), now_ms.saturating_sub(*fetched_at) < FRESH_MS));
+    }
     let dir = dir(data_dir);
     let stored: Stored = serde_json::from_slice(&std::fs::read(dir.join(format!("{place_id}.json"))).ok()?).ok()?;
     let (icon, banner) = (icon_file(&dir, place_id), banner_file(&dir, place_id));
     let game = Game { place_id, icon: icon.is_file().then_some(icon), banner: banner.is_file().then_some(banner), ..stored.game };
+    if let Ok(mut guard) = mem_cache().write() {
+        if guard.len() >= MAX_MEM_GAMES {
+            guard.clear();
+        }
+        guard.insert(key, (game.clone(), stored.fetched_at));
+    }
     Some((game, now_ms.saturating_sub(stored.fetched_at) < FRESH_MS))
 }
 
 pub async fn fetch(data_dir: &Path, place_id: i64) -> Option<Game> {
-    let universe = place_universe(place_id).await?;
-    let (details, votes, icon, banner) = tokio::join!(details(universe), votes(universe), place_icon(place_id), banner(universe));
-    let details = details?;
     let dir = dir(data_dir);
-    std::fs::create_dir_all(&dir).inspect_err(|e| log::debug!("launch card: no cache folder: {e}")).ok()?;
-    let (icon, banner) = tokio::join!(save(icon, icon_file(&dir, place_id)), save(banner, banner_file(&dir, place_id)));
+    let icon_path = icon_file(&dir, place_id);
+    let banner_path = banner_file(&dir, place_id);
+    let icon_task = async { save(place_icon(place_id).await, icon_path).await };
+    let universe_task = async {
+        let universe = place_universe(place_id).await?;
+        let (details, votes, banner) = tokio::join!(
+            details(universe),
+            votes(universe),
+            async { save(banner(universe).await, banner_path).await }
+        );
+        Some((details?, votes, banner))
+    };
+    let (icon, uni) = tokio::join!(icon_task, universe_task);
+    let (details, votes, banner) = uni?;
+    let fetched_at = crate::now_ms();
     let game = Game {
         place_id,
         name: details.name.unwrap_or_default(),
@@ -65,26 +100,53 @@ pub async fn fetch(data_dir: &Path, place_id: i64) -> Option<Game> {
         icon,
         banner,
     };
-    let stored = Stored { fetched_at: crate::now_ms(), game: Game { icon: None, banner: None, ..game.clone() } };
-    if let Err(e) = serde_json::to_vec(&stored).map_err(std::io::Error::from).and_then(|json| write_atomic(&dir.join(format!("{place_id}.json")), &json)) {
-        log::debug!("launch card: game not cached: {e}");
+    if let Ok(mut guard) = mem_cache().write() {
+        if guard.len() >= MAX_MEM_GAMES {
+            guard.clear();
+        }
+        guard.insert((data_dir.to_path_buf(), place_id), (game.clone(), fetched_at));
     }
-    prune(&dir, SystemTime::now());
+    let stored = Stored { fetched_at, game: Game { icon: None, banner: None, ..game.clone() } };
+    let write_dir = dir.clone();
+    if let Ok(json) = serde_json::to_vec(&stored) {
+        let _ = tokio::task::spawn_blocking(move || {
+            if std::fs::create_dir_all(&write_dir).is_ok()
+                && let Err(e) = write_atomic(&write_dir.join(format!("{place_id}.json")), &json)
+            {
+                log::debug!("launch card: game not cached: {e}");
+            }
+            let last = LAST_PRUNE_MS.load(Ordering::Relaxed);
+            if fetched_at.saturating_sub(last) >= PRUNE_EVERY_MS
+                && LAST_PRUNE_MS.compare_exchange(last, fetched_at, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+            {
+                let _ = std::thread::Builder::new().name("aerozine-game-prune".into()).spawn(move || {
+                    prune(&write_dir, SystemTime::now());
+                });
+            }
+        })
+        .await;
+    }
     Some(game)
 }
 
 pub async fn save(url: Option<String>, path: PathBuf) -> Option<PathBuf> {
     let url = url.filter(|u| is_rbxcdn(u))?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok()?;
-    }
     let bytes = download(&url).await?;
     if !bytes.starts_with(PNG) {
         log::debug!("launch card: an image wasn't a PNG");
         return None;
     }
-    write_atomic(&path, &bytes).inspect_err(|e| log::debug!("launch card: image not saved: {e}")).ok()?;
-    Some(path)
+    let out = path.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent).ok()?;
+        }
+        write_atomic(&out, &bytes).inspect_err(|e| log::debug!("launch card: image not saved: {e}")).ok()?;
+        Some(out)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[derive(Deserialize)]
@@ -140,8 +202,19 @@ struct Banners {
 
 pub(crate) fn http() -> Option<&'static reqwest::Client> {
     static HTTP: OnceLock<Option<reqwest::Client>> = OnceLock::new();
-    HTTP.get_or_init(|| reqwest::Client::builder().user_agent(USER_AGENT).timeout(TIMEOUT).build().inspect_err(|e| log::warn!("launch card: no HTTP client: {e}")).ok())
-        .as_ref()
+    HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(TIMEOUT)
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .http2_keep_alive_while_idle(true)
+            .build()
+            .inspect_err(|e| log::warn!("launch card: no HTTP client: {e}"))
+            .ok()
+    })
+    .as_ref()
 }
 
 async fn get<T: DeserializeOwned>(url: &str) -> Option<T> {
@@ -158,7 +231,7 @@ async fn download(url: &str) -> Option<Vec<u8>> {
     if resp.content_length().is_some_and(|n| n > MAX_IMAGE_BYTES) {
         return None;
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(resp.content_length().unwrap_or(0).min(MAX_IMAGE_BYTES) as usize);
     while let Some(chunk) = resp.chunk().await.ok()? {
         if (out.len() + chunk.len()) as u64 > MAX_IMAGE_BYTES {
             return None;
@@ -200,7 +273,10 @@ fn is_rbxcdn(url: &str) -> bool {
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ext = format!("tmp-{}-{seq}", std::process::id());
+    let tmp = path.with_extension(ext);
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(tmp, path)
 }
